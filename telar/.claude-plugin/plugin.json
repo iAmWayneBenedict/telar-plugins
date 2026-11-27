@@ -1,6 +1,6 @@
 {
   "name": "telar",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Connect your agent to your Telar workspace.",
   "userConfig": {
     "telar_url": {
@@ -24,6 +24,12 @@
       "type": "boolean",
       "title": "Activity log",
       "description": "After a session with at least 3 tool calls, share only counts, the branch, a short commit, and up to 10 changed file paths with Telar. Never prompts, replies, or file contents.",
+      "default": false
+    },
+    "save_reminders": {
+      "type": "boolean",
+      "title": "Save reminders",
+      "description": "After 40 tool calls, or 12 prompts, since the last checkpoint or memory save, remind the agent once to save anything durable. Local only: nothing is sent to Telar.",
       "default": false
     }
   },

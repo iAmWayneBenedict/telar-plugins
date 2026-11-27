@@ -7,7 +7,7 @@
   through `save_memories`, and only when `auto_save` is on (default off). The `telar_remember` tool is the
   explicit path for "remember this". Whole turns are never stored (`sync_turn` only flushes the batch).
 - Project: the working directory (`cwd`) resolves like the other Telar integrations: the `folder_id` in
-  `<git top-level>/.telar/project.json`, else the D3 slug, and it is sent with every recall and save so the
+  `<git top-level>/.telar/project.json`, else the folder ID of the private mapping (`${XDG_CONFIG_HOME:-~/.config}/telar/projects.json`, the longest mapped directory that contains the working directory), else the D3 slug, and it is sent with every recall and save so the
   server's `memory_disabled_for_project` applies to unlinked repositories too (a project the server does not
   know is dropped after its `not_found`). `"memory": "off"` there (or an
   unusable project name) means no recall, no saves, and no `telar_remember` tool.
@@ -219,6 +219,13 @@ class TelarMemoryProvider(_compat.MemoryProvider):
     def on_session_end(self, messages: list) -> None:
         self.flush()
 
+    def on_pre_compress(self, messages: Any = None, **kwargs: Any) -> str:
+        """Hermes is about to compact the context. The outbox is sent in the background, so compaction never waits,
+        and nothing is added to the compaction summary."""
+        if self._outbox:
+            self._outbox.flush_in_background()
+        return ""
+
     def shutdown(self) -> None:
         self.flush()
         for thread in self._threads:
@@ -230,6 +237,7 @@ class TelarMemoryProvider(_compat.MemoryProvider):
             {"key": "token", "description": "Telar agent token", "secret": True, "required": True, "env_var": "TELAR_MCP_TOKEN"},
             {"key": "auto_save", "description": "Save facts Hermes marks for memory automatically", "type": "boolean", "default": False},
             {"key": "note_recall", "description": "Add up to five matching Telar notes to a turn", "type": "boolean", "default": False},
+            {"key": "save_reminders", "description": "Remind the agent to save after 40 tool calls or 12 turns (local only)", "type": "boolean", "default": False},
         ]
 
     def save_config(self, values: dict[str, Any], hermes_home: str) -> None:

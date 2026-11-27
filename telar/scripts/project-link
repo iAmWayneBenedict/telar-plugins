@@ -1,16 +1,71 @@
 #!/bin/sh
-# Shared by the Telar hook scripts, which source it. Resolves the linked project from
-# .telar/project.json or the repository name. Sets folder_id, slug, and memory_off
-# ("true" when the repository opted out); exits quietly when the slug is unusable.
+# Shared by the Telar hook scripts, which source it. Resolves the linked project in this order: folder_id in
+# .telar/project.json, then the private mapping ${XDG_CONFIG_HOME:-~/.config}/telar/projects.json (the longest mapped
+# directory that contains the current directory), then the repository name. Sets folder_id, slug, and memory_off
+# ("true" when the repository opted out); exits quietly when the slug is unusable. Only the folder ID is ever sent.
 # Also sets host ("t3", "claude-code", or "none") from $sid (the harness session ID, possibly
 # empty) and the environment, and t3_thread (the raw T3 thread ID when host is "t3").
 # Needs $top (the repository root, possibly empty).
 folder_id=
 memory_off=
 project_file=${top:-.}/.telar/project.json
-if [ -f "$project_file" ] && command -v python3 >/dev/null 2>&1; then
-  folder_id=$(python3 -I -c 'import json,sys; x=json.load(open(sys.argv[1])); v=x.get("folder_id", ""); print(v if isinstance(v,str) and all(c.isalnum() or c in "-_" for c in v) else "")' "$project_file" 2>/dev/null) || folder_id=
-  memory_off=$(python3 -I -c 'import json,sys; print("true" if json.load(open(sys.argv[1])).get("memory") == "off" else "")' "$project_file" 2>/dev/null) || memory_off=
+# One Python program reads both files with the validation of the OpenCode and Hermes resolvers (project.ts and
+# project.py): folder IDs match [A-Za-z0-9_-]+, and a missing, non-regular,
+# malformed, or (mapping only) oversized file counts as empty. The mode argument selects the value it prints.
+telar_link_py='
+import json, os, re, stat, sys
+LIMIT = 64 * 1024
+ID = re.compile(r"[A-Za-z0-9_-]+")
+def refuse(name):
+    raise ValueError(name)
+def load(path, limit):
+    try:
+        info = os.stat(path)
+        if not stat.S_ISREG(info.st_mode) or (limit and info.st_size > limit):
+            return None
+        with open(path, "rb") as handle:
+            raw = handle.read(limit + 1 if limit else -1)
+        if limit and len(raw) > limit:
+            return None
+        return json.loads(raw.decode("utf-8"), parse_constant=refuse)
+    except Exception:
+        return None
+mode, path = sys.argv[1], sys.argv[2]
+value = load(path, LIMIT if mode == "mapped" else 0) if path else None
+if mode == "folder":
+    folder = value.get("folder_id") if isinstance(value, dict) else None
+    print(folder if isinstance(folder, str) and ID.fullmatch(folder) else "")
+elif mode == "memory":
+    print("true" if isinstance(value, dict) and value.get("memory") == "off" else "")
+else:
+    paths = value.get("paths") if isinstance(value, dict) else None
+    here = os.path.realpath(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] else ""
+    best = None
+    for key, folder in (paths.items() if isinstance(paths, dict) and here else []):
+        try:
+            if not isinstance(key, str) or not key.startswith("/") or not isinstance(folder, str) or not ID.fullmatch(folder) or not os.path.isdir(key):
+                continue
+            real = os.path.realpath(key)
+        except Exception:
+            continue
+        prefix = real if real.endswith("/") else real + "/"
+        if (here == real or here.startswith(prefix)) and (best is None or len(real) > best[0]):
+            best = (len(real), folder)
+    print(best[1] if best else "")
+'
+if command -v python3 >/dev/null 2>&1; then
+  if [ -f "$project_file" ]; then
+    folder_id=$(python3 -I -c "$telar_link_py" folder "$project_file" 2>/dev/null) || folder_id=
+    memory_off=$(python3 -I -c "$telar_link_py" memory "$project_file" 2>/dev/null) || memory_off=
+  fi
+  telar_config_base=${XDG_CONFIG_HOME:-}
+  if [ -z "$telar_config_base" ] && [ -n "${HOME:-}" ]; then telar_config_base=$HOME/.config; fi
+  telar_mapping_file=
+  if [ -n "$telar_config_base" ]; then telar_mapping_file=$telar_config_base/telar/projects.json; fi
+  if [ -z "$folder_id" ] && [ -f "$telar_mapping_file" ]; then
+    telar_here=$(pwd -P 2>/dev/null) || telar_here=
+    folder_id=$(python3 -I -c "$telar_link_py" mapped "$telar_mapping_file" "$telar_here" 2>/dev/null) || folder_id=
+  fi
 fi
 slug=
 if [ -z "$folder_id" ]; then

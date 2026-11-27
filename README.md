@@ -38,8 +38,9 @@ codex mcp add telar --url 'https://YOUR-TELAR-HOST/mcp/'
 codex mcp login telar
 ```
 
-The plugin supplies the skills. You add the MCP server yourself because it needs your Telar address. This plugin
-installs no session hooks for Codex, so the optional features below are Claude Code only.
+The plugin supplies the skills. You add the MCP server yourself because it needs your Telar address. The plugin also
+ships Codex hooks for the optional features below. Codex runs a hook only after you trust it: open `/hooks` in Codex
+and review the Telar hooks. Codex asks again when a hook script changes.
 
 ## Hermes Agent
 
@@ -55,13 +56,23 @@ Without that token the memory provider reports itself unavailable. The MCP tools
 
 ## Optional token features
 
-Claude Code uses an agent token only for these features, and only when you set it:
+Claude Code and Codex use an agent token only for these features, and only when you turn them on:
 
-| Feature | Setting | Token needs |
-| --- | --- | --- |
-| Session brief | `session_brief` (off by default) | `telar_token` |
-| Activity log | `activity_log` (off by default) | `memory:write` or `notes:write` |
-| Offline outbox | always on; sends nothing without a token | `telar_token` |
+| Feature | Claude Code | Codex | Token needs |
+| --- | --- | --- | --- |
+| Session brief | `session_brief` (off by default) | `TELAR_SESSION_BRIEF=true` (off by default) | token |
+| Activity log | `activity_log` (off by default) | `TELAR_ACTIVITY_LOG=true` (off by default) | `memory:write` or `notes:write` |
+| Offline outbox | always on; sends nothing without a token | always on; sends nothing without `TELAR_MCP_TOKEN` | token |
+
+The outbox is flushed when a session starts and before the agent compacts its context, so queued writes are sent
+without waiting for compaction. Codex reads its settings from the environment that starts it: set `TELAR_URL`,
+`TELAR_MCP_TOKEN` and the two switches before you start Codex, and trust the hooks in `/hooks`. Codex gives a subagent's hooks the
+parent session ID, so a subagent's tool calls count toward its parent session.
+
+Save reminders (`save_reminders` in Claude Code, `TELAR_SAVE_REMINDERS=true` in Codex) are also off by default, and they
+need no token. After 40 tool calls, or 12 prompts in Claude Code, since the last checkpoint or memory save, the agent gets
+one reminder to save anything durable. Nothing is sent to Telar. The reminder stays silent in incognito sessions and in
+repositories with memory turned off.
 
 Create the token in Telar **Settings → MCP** and copy it when it is shown. Use an `https://` URL, because the token
 travels in a request header. Enter the token with `/plugin configure telar@telar` so Claude Code stores it as a secret.

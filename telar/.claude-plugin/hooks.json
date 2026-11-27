@@ -5,15 +5,27 @@
     }, {
       "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/outbox\" flush", "timeout": 10, "async": true}]
     }],
+    "UserPromptSubmit": [{
+      "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/save-reminder\" prompt", "timeout": 3}]
+    }],
+    "PostToolUse": [{
+      "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/save-reminder\" tool", "timeout": 3}]
+    }, {
+      "matcher": "^mcp__(plugin_telar_)?telar__(save_memory|save_memories|save_checkpoint|finish_checkpoint|save_decision)$",
+      "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/save-reminder\" saved", "timeout": 3}]
+    }],
     "PostToolUseFailure": [{
       "matcher": "mcp__plugin_telar_telar__(save_memory|save_memories|save_checkpoint|finish_checkpoint|save_decision)",
       "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/outbox\" hook", "timeout": 3}]
+    }],
+    "PreCompact": [{
+      "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/outbox\" flush", "timeout": 10, "async": true}]
     }],
     "Stop": [{
       "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/session-activity\" stop", "timeout": 5, "async": true}]
     }],
     "SessionEnd": [{
-      "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/session-activity\" end", "timeout": 2}]
+      "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/session-activity\" end", "timeout": 2}, {"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/save-reminder\" end", "timeout": 2}]
     }]
   }
 }

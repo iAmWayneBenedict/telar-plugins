@@ -90,13 +90,15 @@ t3_environment=
 # Reports after every turn replace one another on the server, keyed by this thread: the raw
 # T3 thread ID inside T3 Code, otherwise a hash of "<host>:<session id>".
 payload=$(python3 -I -c '
-import hashlib, json, subprocess, sys
+import hashlib, json, os, subprocess, sys
 project, tools, prompts, sid, host, t3_thread, t3_environment = sys.argv[1:8]
 def git(*args):
+    # The fsmonitor override stops git from starting a configured monitor program, and git gets no Telar token.
+    env = {key: value for key, value in os.environ.items() if not ("TELAR" in key and "TOKEN" in key)}
     try:
         # No optional locks: a background status must never take .git/index.lock
         # while the agent is committing in the same repository.
-        return subprocess.run(["git", "--no-optional-locks", *args], capture_output=True, text=True, timeout=1).stdout
+        return subprocess.run(["git", "-c", "core.fsmonitor=false", "--no-optional-locks", *args], capture_output=True, text=True, timeout=1, env=env).stdout
     except (OSError, subprocess.SubprocessError):
         return ""
 branch = git("rev-parse", "--abbrev-ref", "HEAD").strip()

@@ -1,6 +1,6 @@
 {
   "name": "telar",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Connect your agent to your Telar workspace.",
   "keywords": [
     "telar",
@@ -8,6 +8,7 @@
     "tasks"
   ],
   "skills": "./skills",
+  "hooks": "./.codex-plugin/hooks.json",
   "interface": {
     "displayName": "Telar",
     "shortDescription": "Work with your Telar workspace",

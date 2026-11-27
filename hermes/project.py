@@ -1,23 +1,42 @@
-"""`.telar/project.json` (committed, ID-only) and project slug resolution (plan D3)."""
+"""`.telar/project.json` (committed, ID-only), the private path mapping (AP23), and project slug resolution (plan D3)."""
 
 from __future__ import annotations
 
 import json
 import os
 import re
+import stat
 import subprocess
 from pathlib import Path
 from typing import Optional
 
 _SLUG = re.compile(r"[a-z0-9._-]{1,100}")
+_FOLDER_ID = re.compile(r"[A-Za-z0-9_-]+")
+MAPPING_LIMIT = 64 * 1024  # bytes; a larger private mapping file counts as absent
+
+
+def _refuse(name: str) -> None:
+    raise ValueError(f"not JSON: {name}")
+
+
+def _load(path: Path, limit: int = 0) -> object:
+    """Parsed JSON from a regular file, strict like JSON.parse (no NaN or Infinity). Raises OSError or ValueError."""
+    info = os.stat(path)
+    if not stat.S_ISREG(info.st_mode) or (limit and info.st_size > limit):
+        raise ValueError("not a regular file, or too large")
+    with open(path, "rb") as handle:
+        raw = handle.read(limit + 1 if limit else -1)
+    if limit and len(raw) > limit:
+        raise ValueError("too large")
+    return json.loads(raw.decode("utf-8"), parse_constant=_refuse)
 
 
 def read_link(directory: Optional[str]) -> dict:
     if not directory:
         return {}
     try:
-        value = json.loads((Path(directory) / ".telar" / "project.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        value = _load(Path(directory, ".telar", "project.json"))
+    except (OSError, ValueError, RecursionError):
         return {}
     return value if isinstance(value, dict) else {}
 
@@ -28,7 +47,50 @@ def memory_off(link: dict) -> bool:
 
 def folder_id(link: dict) -> Optional[str]:
     value = link.get("folder_id")
-    return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]+", value) else None
+    return value if isinstance(value, str) and _FOLDER_ID.fullmatch(value) else None
+
+
+def mapping_file(environ: Optional[dict] = None) -> Optional[Path]:
+    """`${XDG_CONFIG_HOME:-$HOME/.config}/telar/projects.json`, or None when neither variable gives a base."""
+    env = os.environ if environ is None else environ
+    base = env.get("XDG_CONFIG_HOME")
+    if not base and env.get("HOME"):
+        base = os.path.join(env["HOME"], ".config")
+    return Path(base, "telar", "projects.json") if base else None
+
+
+def read_mapping(environ: Optional[dict] = None) -> dict:
+    """The `paths` object of the private mapping; {} when the file is absent, unreadable, oversized, or malformed."""
+    path = mapping_file(environ)
+    if path is None:
+        return {}
+    try:
+        value = _load(path, MAPPING_LIMIT)
+    except (OSError, ValueError, RecursionError):
+        return {}
+    paths = value.get("paths") if isinstance(value, dict) else None
+    return paths if isinstance(paths, dict) else {}
+
+
+def mapped_folder(directory: str, environ: Optional[dict] = None) -> Optional[str]:
+    """The folder ID of the longest mapped directory that contains `directory` on whole path segments, or None.
+    Keys and the directory are compared as resolved real paths. Invalid entries are skipped without a message."""
+    paths = read_mapping(environ)
+    if not paths or not directory or not os.path.isdir(directory):
+        return None
+    here = os.path.realpath(directory)
+    best: Optional[tuple[int, str]] = None
+    for key, folder in paths.items():
+        try:
+            if not isinstance(key, str) or not key.startswith("/") or not isinstance(folder, str) or not _FOLDER_ID.fullmatch(folder) or not os.path.isdir(key):
+                continue
+            real = os.path.realpath(key)
+        except (OSError, ValueError):
+            continue
+        prefix = real if real.endswith("/") else real + "/"
+        if (here == real or here.startswith(prefix)) and (best is None or len(real) > best[0]):
+            best = (len(real), folder)
+    return best[1] if best else None
 
 
 def _git(directory: str, *args: str) -> str:
@@ -64,10 +126,11 @@ def derive_slug(directory: str, environ: Optional[dict] = None) -> Optional[str]
 
 
 def resolve(directory: str, environ: Optional[dict] = None) -> "tuple[Optional[str], bool]":
-    """`(project, memory_off)` for a working directory. `project` is the linked folder ID from
-    `<git top-level>/.telar/project.json`, else the D3 slug, else None when the slug is unusable."""
+    """`(project, memory_off)` for a working directory. `project` is, in order: the folder ID in
+    `<git top-level>/.telar/project.json`, the folder ID of the private mapping that contains `directory`, the D3 slug,
+    or None when the slug is unusable. `memory_off` is read from the same project.json."""
     link = read_link(repository_root(directory))
-    return folder_id(link) or derive_slug(directory, environ), memory_off(link)
+    return folder_id(link) or mapped_folder(directory, environ) or derive_slug(directory, environ), memory_off(link)
 
 
 def resolve_slug(directory: str, environ: Optional[dict] = None) -> Optional[str]:

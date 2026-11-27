@@ -1,0 +1,95 @@
+#!/bin/sh
+# Opt-in save reminders (AP21). Usage: save-reminder <prompt|tool|saved|end>, with the hook JSON on stdin.
+# After 40 tool calls, or 12 user turns (prompt mode only; Codex sends no turns here), since the last successful
+# checkpoint or memory save, the hook adds one short reminder to the model's context. A successful save resets the
+# counters and re-arms the reminder. The hook saves nothing, uploads nothing, and never contacts Telar, so it works
+# when the server is down. It stays silent when the session is incognito, when the repository has "memory":"off",
+# and in delegated T3 child threads. A Telar save tool or a subagent's call (hook JSON with a string agent_id) neither
+# counts nor consumes the reminder. Counting is plain shell, so a tool call pays almost nothing; the project lookup
+# runs only once per reminder. Prints nothing except that one JSON line, and always exits 0.
+mode=${1:-}
+# Off unless the user turned it on. This check comes first, so a disabled hook costs almost nothing.
+[ "${CLAUDE_PLUGIN_OPTION_SAVE_REMINDERS:-false}" = true ] || exit 0
+case "$mode" in prompt|tool|saved|end) ;; *) exit 0;; esac
+input=$(cat)
+
+# The first value of a top-level-looking JSON key. awk takes the first occurrence, so a key name quoted inside a tool
+# input cannot shadow the real one. Callers validate what comes back.
+field() {
+  printf '%s' "$input" | awk -v key="\"$1\"" 'BEGIN { RS = "\001" } {
+    i = index($0, key); if (i == 0) exit
+    s = substr($0, i + length(key))
+    sub(/^[ \t\r\n]*:[ \t\r\n]*"/, "", s)
+    sub(/".*/, "", s)
+    print s
+  }'
+}
+sid=$(field session_id)
+case "$sid" in ''|*[!A-Za-z0-9_-]*) exit 0;; esac
+[ "${#sid}" -le 100 ] || exit 0
+
+data=${CLAUDE_PLUGIN_DATA:-${TMPDIR:-/tmp}/telar-plugin-$(id -u)}
+[ ! -L "$data" ] || exit 0
+directory=$data/save-reminders
+(umask 077 && mkdir -p "$directory") 2>/dev/null || exit 0
+[ -d "$directory" ] && [ ! -L "$directory" ] && [ -O "$directory" ] || exit 0
+state=$directory/$sid
+
+# Session end only forgets this session's counters. Old ones are swept after 30 days.
+if [ "$mode" = end ]; then
+  rm -f "$state"
+  find "$directory" -type f -mtime +30 -exec rm -f {} + 2>/dev/null
+  exit 0
+fi
+# Incognito is the same per-session flag the activity log honours (see incognito).
+[ ! -e "$data/incognito/$sid" ] || exit 0
+# A subagent's call neither counts nor consumes the reminder. Codex sends "agent_id": null for its own thread, which does
+# not match. The saved mode still runs for a subagent, because a save it makes is a real save.
+case "$input" in *'"agent_id":"'*|*'"agent_id": "'*) [ "$mode" = saved ] || exit 0;; esac
+# A Telar save tool never touches the counters. Its own PostToolUse hook may run at the same moment, and a count taken
+# here would overwrite that reset; a save as the 40th call also never prints a reminder. The saved mode resets on success.
+if [ "$mode" = tool ]; then
+  name=$(field tool_name)
+  name=${name#mcp__}
+  name=${name#plugin_telar_}
+  case "$name" in telar__save_memory|telar__save_memories|telar__save_checkpoint|telar__finish_checkpoint|telar__save_decision) exit 0;; esac
+fi
+
+store() {
+  [ ! -L "$state" ] || exit 0
+  printf '%s %s %s\n' "$1" "$2" "$3" > "$state.$$" && mv -f "$state.$$" "$state"
+}
+
+tools=0 prompts=0 reminded=0
+if [ -f "$state" ]; then read -r tools prompts reminded < "$state"; fi
+case "$tools" in ''|*[!0-9]*) tools=0;; esac
+case "$prompts" in ''|*[!0-9]*) prompts=0;; esac
+case "$reminded" in 1) ;; *) reminded=0;; esac
+
+case "$mode" in
+  saved) store 0 0 0; exit 0;;
+  tool) tools=$((tools + 1));;
+  prompt) prompts=$((prompts + 1));;
+esac
+
+# One reminder per save cycle. It is recorded before the project lookup below, so a silenced cycle is not re-checked.
+if [ "$reminded" = 1 ] || { [ "$tools" -lt 40 ] && [ "$prompts" -lt 12 ]; }; then
+  store "$tools" "$prompts" "$reminded"
+  exit 0
+fi
+store "$tools" "$prompts" 1
+
+# Silent when the repository opted out of memory, when the project cannot be resolved, and in T3 child threads.
+cwd=$(field cwd)
+[ -n "$cwd" ] && [ -d "$cwd" ] || exit 0
+cd "$cwd" 2>/dev/null || exit 0
+top=$(git rev-parse --show-toplevel 2>/dev/null) || top=
+. "$(dirname "$0")/project-link"
+[ -z "$memory_off" ] || exit 0
+! telar_is_child_session || exit 0
+
+event=PostToolUse
+[ "$mode" != prompt ] || event=UserPromptSubmit
+reminder='Telar save check: this session has gone a while without a saved checkpoint or memory. If the work so far produced something durable (a decision, a finished step, or a fact a later session will need), save it now with save_checkpoint or save_memory. If nothing is worth keeping, skip it. Never save transcripts, secrets, or routine progress.'
+printf '{"hookSpecificOutput":{"hookEventName":"%s","additionalContext":"%s"}}\n' "$event" "$reminder"
+exit 0

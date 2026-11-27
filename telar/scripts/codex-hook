@@ -1,0 +1,402 @@
+#!/bin/sh
+'''command' -v python3 >/dev/null 2>&1 || exit 0; case "$1" in prompt) input=$(cat); case "$input" in *ncognito*) ;; *) [ "${TELAR_ACTIVITY_LOG:-}" = true ] || exit 0;; esac; printf '%s' "$input" | python3 -I "$0" "$@" 2>/dev/null; exit 0;; tool) [ "${TELAR_ACTIVITY_LOG:-}" = true ] || { cat >/dev/null; exit 0; };; tool-reminder|saved) [ "${TELAR_SAVE_REMINDERS:-}" = true ] || { cat >/dev/null; exit 0; };; esac; exec python3 -I "$0" "$@" 2>/dev/null
+' '''
+"""Codex lifecycle hooks for the Telar plugin.
+
+Usage: codex-hook <session-start|prompt|tool|tool-reminder|saved|capture|stop|flush>, with the hook's JSON on stdin.
+
+Codex sets PLUGIN_ROOT and PLUGIN_DATA for these commands. The shared scripts read Claude Code's
+CLAUDE_PLUGIN_* variables and option names, so this file maps the TELAR_* settings that Codex reads onto
+them and leaves those scripts unchanged. Everything is opt-in except the offline outbox (`capture` and
+`flush`), which needs TELAR_URL and TELAR_MCP_TOKEN, as it does in Claude Code:
+
+- TELAR_SESSION_BRIEF=true prints a short, read-only project brief at session start.
+- TELAR_ACTIVITY_LOG=true counts tool calls and prompts per session. After a turn in a session with at
+  least 3 tool calls, it reports only those counts, the branch, a short commit, and up to 10 changed paths.
+- TELAR_SAVE_REMINDERS=true reminds the agent once, after 40 tool calls since its last successful checkpoint or
+  memory save, to save anything durable. Codex sends no prompt counts here, so only tool calls count. The
+  reminder is local: the shared save-reminder script adds it as context and sends nothing to Telar.
+
+- A prompt that starts with $telar:incognito, $incognito, or /incognito turns activity logging and save reminders off
+  for that session; "off" after it turns them back on. The prompt is matched in memory and this works even when the
+  other switches are off. Codex's own incognito flag does not exist, so this hook sets the same flag the Claude Code
+  command sets.
+
+Prompt text, tool inputs and outputs, transcripts, diffs, and file contents are never stored or sent, and
+the token is never printed or written. Only the brief is printed. Every mode exits 0, so a hook never
+interrupts Codex. Counts come from these hooks, not from Codex's transcript, whose format is not stable.
+"""
+
+import fcntl
+import hashlib
+import http.client
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+SCRIPTS = Path(__file__).resolve().parent
+PLUGIN_ROOT = os.environ.get("PLUGIN_ROOT") or str(SCRIPTS.parent)
+THRESHOLD = 3  # the same minimum as the Claude Code activity log
+KEEP = 30 * 86400  # counters of sessions idle this long are swept at session start
+SESSION = re.compile(r"[A-Za-z0-9_-]{1,100}")
+WRITE_TOOL = re.compile(r"mcp__(?:plugin_telar_)?telar__(save_memory|save_memories|save_checkpoint|finish_checkpoint|save_decision)")
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+OPENER = urllib.request.build_opener(NoRedirect())
+
+
+def data_location() -> Path:
+    return Path(os.environ.get("PLUGIN_DATA") or os.environ.get("CLAUDE_PLUGIN_DATA") or os.path.join(os.environ.get("TMPDIR") or "/tmp", "telar-plugin-" + str(os.getuid())))
+
+
+def private_directory(path: Path) -> None:
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise OSError("unsafe directory")
+    if info.st_mode & 0o077:
+        path.chmod(0o700)
+
+
+def data_dir() -> Path:
+    data = data_location()
+    data.mkdir(mode=0o700, parents=True, exist_ok=True)
+    private_directory(data)
+    return data
+
+
+def child_env(data: Path) -> dict:
+    env = dict(os.environ)
+    # A Codex session is never a Claude Code T3 thread, and the shared scripts check for one.
+    env.pop("CLAUDE_CODE_ENTRYPOINT", None)
+    env.update({
+        "CLAUDE_PLUGIN_ROOT": PLUGIN_ROOT,
+        "CLAUDE_PLUGIN_DATA": str(data),
+        "CLAUDE_PLUGIN_OPTION_TELAR_URL": os.environ.get("TELAR_URL", ""),
+        "CLAUDE_PLUGIN_OPTION_TELAR_TOKEN": os.environ.get("TELAR_MCP_TOKEN", ""),
+        "CLAUDE_PLUGIN_OPTION_SESSION_BRIEF": os.environ.get("TELAR_SESSION_BRIEF", "false"),
+        "CLAUDE_PLUGIN_OPTION_SAVE_REMINDERS": os.environ.get("TELAR_SAVE_REMINDERS", "false"),
+    })
+    return env
+
+
+def run(script: str, args: list, data: Path, stdin=None, timeout: float = 5):
+    """Runs a shared script with stdin closed unless it is given input; its output is never shown to Codex."""
+    feed = {"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}
+    return subprocess.run([str(SCRIPTS / script), *args], capture_output=True, text=True, env=child_env(data), timeout=timeout, **feed)
+
+
+def git(cwd: str, *args: str) -> str:
+    # No optional locks: a background status must never take .git/index.lock while the agent commits. The fsmonitor
+    # override stops git from starting a configured monitor program, and git gets no Telar token in its environment.
+    env = {key: value for key, value in os.environ.items() if not ("TELAR" in key and "TOKEN" in key)}
+    try:
+        return subprocess.run(["git", "-c", "core.fsmonitor=false", "--no-optional-locks", *args], cwd=cwd, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, timeout=1).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+RAW_INPUT = ""  # the hook's JSON exactly as Codex sent it, for the shared scripts that read it themselves
+
+
+def read_hook() -> dict:
+    global RAW_INPUT
+    RAW_INPUT = sys.stdin.read()
+    try:
+        value = json.loads(RAW_INPUT)
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def session_of(hook: dict):
+    sid = hook.get("session_id")
+    return sid if isinstance(sid, str) and SESSION.fullmatch(sid) else None
+
+
+def cwd_of(hook: dict):
+    cwd = hook.get("cwd")
+    return cwd if isinstance(cwd, str) and os.path.isdir(cwd) else None
+
+
+def activity_enabled() -> bool:
+    return os.environ.get("TELAR_ACTIVITY_LOG") == "true"
+
+
+def telar_url() -> str:
+    url = os.environ.get("TELAR_URL", "").rstrip("/")
+    parsed = urllib.parse.urlsplit(url)
+    return url if parsed.scheme in ("http", "https") and parsed.hostname and not (parsed.username or parsed.password or parsed.query or parsed.fragment) else ""
+
+
+def token() -> str:
+    value = os.environ.get("TELAR_MCP_TOKEN", "")
+    return value if value and "\n" not in value and "\r" not in value else ""
+
+
+def open_state(path: Path):
+    """A locked state file, created 0600 and never followed through a symlink."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    handle = os.fdopen(fd, "r+")
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise OSError("unsafe state file")
+        fcntl.flock(handle, fcntl.LOCK_EX)
+    except BaseException:
+        handle.close()
+        raise
+    return handle
+
+
+def state_file(data: Path, sid: str, suffix: str = "") -> Path:
+    directory = data / "codex-activity"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    private_directory(directory)
+    return directory / (sid + suffix)
+
+
+def read_counts(state) -> tuple:
+    state.seek(0)
+    parts = state.read().split()
+    try:
+        return int(parts[0]), int(parts[1])
+    except (IndexError, ValueError):
+        return 0, 0
+
+
+def write_counts(state, tools: int, prompts: int) -> None:
+    state.seek(0)
+    state.truncate()
+    state.write(f"{tools} {prompts}")
+    state.flush()
+
+
+def count(hook: dict, index: int) -> None:
+    """index 0 counts tool calls, index 1 counts prompts. Only the numbers are kept, and nothing is counted while incognito."""
+    sid = session_of(hook)
+    if not (activity_enabled() and sid):
+        return
+    data = data_dir()
+    if incognito_path(data, sid).exists():
+        return
+    with open_state(state_file(data, sid)) as state:
+        counts = list(read_counts(state))
+        counts[index] += 1
+        write_counts(state, *counts)
+
+
+# A prompt that starts with the incognito skill: "$telar:incognito" or "$incognito" (Codex's skill mention), "/incognito",
+# or the Markdown-link form "[$telar:incognito](path)" that a picked skill may leave behind. Text after it on the same line
+# is the argument; only "off" ends incognito, and any other text keeps it on, so an unclear prompt errs toward incognito.
+INCOGNITO = re.compile(r"\s*\[?[$/](?:telar:)?incognito(?=[\s\]).,;!?]|$)(?:\]\([^)\n]*\))?(?:[ \t]+(?P<arg>[A-Za-z]+))?", re.IGNORECASE)
+
+
+def incognito_path(data: Path, sid: str) -> Path:
+    return data / "incognito" / sid
+
+
+def set_incognito(data: Path, sid: str, on: bool) -> None:
+    """Writes or removes the flag the Claude Code incognito command writes, so every activity and reminder check honours it."""
+    path = incognito_path(data, sid)
+    if not on:
+        path.unlink(missing_ok=True)
+        return
+    directory = data / "incognito"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    private_directory(directory)
+    os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600))
+    os.utime(path)
+
+
+def prompt(hook: dict) -> None:
+    """UserPromptSubmit. The incognito skill sets or clears the session flag, which works even when activity logging is off.
+    The prompt is matched in memory and its text is never stored. An active flag is refreshed, so the 30-day sweep keeps it."""
+    sid = session_of(hook)
+    text = hook.get("prompt")
+    match = INCOGNITO.match(text) if sid and isinstance(text, str) else None
+    if match:
+        set_incognito(data_dir(), sid, (match.group("arg") or "").lower() != "off")
+    elif sid and incognito_path(data_location(), sid).exists():
+        os.utime(incognito_path(data_location(), sid), follow_symlinks=False)
+    count(hook, 1)
+
+
+def sweep(data: Path) -> None:
+    cutoff = time.time() - KEEP
+    for name in ("codex-activity", "save-reminders", "incognito"):
+        directory = data / name
+        if not directory.is_dir() or directory.is_symlink():
+            continue
+        for entry in directory.iterdir():
+            try:
+                if entry.is_file() and not entry.is_symlink() and entry.stat().st_mtime < cutoff:
+                    entry.unlink()
+            except OSError:
+                pass
+
+
+def session_start(hook: dict) -> None:
+    data = data_location()
+    if data.is_dir():
+        sweep(data)
+    cwd = cwd_of(hook)
+    if os.environ.get("TELAR_SESSION_BRIEF") != "true" or not cwd:
+        return
+    done = subprocess.run([str(SCRIPTS / "session-brief")], cwd=cwd, capture_output=True, text=True, env=child_env(data_dir()), stdin=subprocess.DEVNULL, timeout=4)
+    if done.returncode == 0 and done.stdout.strip():
+        # Plain text on stdout is added to the session as developer context.
+        sys.stdout.write(done.stdout)
+
+
+def project_for(cwd: str, sid: str, data: Path):
+    """The shared resolver (project-link) run in a shell: the folder ID or repository slug, and memory off."""
+    top = git(cwd, "rev-parse", "--show-toplevel").strip()
+    script = 'top=$1; sid=$2; . "$3" || exit 1; printf "%s\\n%s\\n%s\\n" "$folder_id" "$slug" "$memory_off"'
+    done = subprocess.run(["sh", "-c", script, "project-link", top, sid, str(SCRIPTS / "project-link")], cwd=cwd, capture_output=True, text=True, env=child_env(data), stdin=subprocess.DEVNULL, timeout=3)
+    lines = done.stdout.split("\n")
+    if done.returncode or len(lines) < 3 or not (lines[0] or lines[1]):
+        return None
+    return {"project": lines[0] or lines[1], "memory_off": lines[2] == "true"}
+
+
+def activity_body(cwd: str, sid: str, project: str, tools: int, prompts: int) -> dict:
+    branch = git(cwd, "rev-parse", "--abbrev-ref", "HEAD").strip()
+    commit = git(cwd, "rev-parse", "--short=12", "HEAD").strip()
+    paths, fields, index = [], git(cwd, "status", "--porcelain=v1", "-z").split("\0"), 0
+    while index < len(fields):
+        entry = fields[index]
+        index += 1
+        if len(entry) < 4:
+            continue
+        if entry[0] in "RC":
+            index += 1
+        path = entry[3:]
+        if path and len(path) <= 200 and not path.startswith(("/", "~")) and ".." not in path.split("/") and path.isprintable() and "\\" not in path:
+            paths.append(path)
+    body = {"project": project, "tool_calls": tools, "prompts": prompts, "thread": hashlib.sha256(("codex:" + sid).encode()).hexdigest(), "paths": paths[:10]}
+    if branch and branch != "HEAD" and len(branch) <= 100 and branch.isprintable():
+        body["branch"] = branch
+    if 7 <= len(commit) <= 40 and all(c in "0123456789abcdef" for c in commit):
+        body["commit"] = commit
+    return body
+
+
+def post_activity(url: str, key: str, body: dict) -> int:
+    request = urllib.request.Request(url + "/api/agent/activity", data=json.dumps(body, separators=(",", ":")).encode(), method="POST", headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
+    try:
+        with OPENER.open(request, timeout=2) as response:
+            return response.status
+    except urllib.error.HTTPError as error:
+        return error.code
+    except (OSError, ValueError, http.client.HTTPException):
+        return 0
+
+
+def report(hook: dict) -> None:
+    """Stop: one activity entry per session, replaced after each turn. Never sent while incognito or memory is off."""
+    sid, cwd, url, key = session_of(hook), cwd_of(hook), telar_url(), token()
+    if not (activity_enabled() and sid and cwd and url and key):
+        return
+    data = data_dir()
+    if (data / "incognito" / sid).exists():
+        return
+    with open_state(state_file(data, sid)) as state:
+        tools, prompts = read_counts(state)
+    if tools < THRESHOLD:
+        return
+    with open_state(state_file(data, sid, ".sent")) as sent:
+        if read_counts(sent) == (tools, prompts):
+            return
+    resolved = project_for(cwd, sid, data)
+    if not resolved or resolved["memory_off"]:
+        return
+    body = activity_body(cwd, sid, resolved["project"], tools, prompts)
+    status = post_activity(url, key, body)
+    if status == 204:
+        run("outbox", ["ack-activity"], data, stdin=json.dumps(body))
+        with open_state(state_file(data, sid, ".sent")) as sent:
+            write_counts(sent, tools, prompts)
+    elif status == 0 or status >= 500:
+        # Only a Telar that did not answer queues the report; the outbox replaces older reports of this thread.
+        run("outbox", ["add"], data, stdin=json.dumps({"tool": "activity", "arguments": body, "session_id": sid, "cwd": cwd}))
+
+
+def failed(response) -> bool:
+    """Whether a tool response reports an error. Codex's exact shape for a failed MCP call is not verified,
+    so anything else is left alone; a reported error is queued only when Telar does not answer a probe."""
+    if isinstance(response, dict):
+        return response.get("isError") is True or bool(response.get("error"))
+    return isinstance(response, str) and re.search(r"error|unreachable|transport|not connected|timed out", response, re.IGNORECASE) is not None
+
+
+def capture(hook: dict) -> None:
+    name = hook.get("tool_name")
+    match = WRITE_TOOL.fullmatch(name) if isinstance(name, str) else None
+    sid = session_of(hook)
+    if not (match and sid and failed(hook.get("tool_response"))):
+        return
+    # The shared hook mode takes the Claude Code tool name, probes Telar, and queues the write only if it cannot be reached.
+    message = {"tool_name": "mcp__plugin_telar_telar__" + match.group(1), "tool_input": hook.get("tool_input"), "session_id": sid, "cwd": cwd_of(hook) or ""}
+    run("outbox", ["hook"], data_dir(), stdin=json.dumps(message), timeout=4)
+
+
+def remind(_hook: dict) -> None:
+    """A tool call, when save reminders are on. The shared script counts it and, at most once per save cycle, prints its
+    reminder as JSON, which is forwarded. The hook stays synchronous: Codex runs an async hook in the background and
+    delivers its output later, so only a synchronous reminder arrives with the turn that caused it."""
+    done = run("save-reminder", ["tool"], data_dir(), stdin=RAW_INPUT, timeout=4)
+    if done.returncode == 0 and done.stdout.strip():
+        sys.stdout.write(done.stdout)
+
+
+def saved(hook: dict) -> None:
+    """A Telar checkpoint or memory save. Codex also runs PostToolUse for failed calls, so only a reported success resets."""
+    if failed(hook.get("tool_response")):
+        return
+    run("save-reminder", ["saved"], data_dir(), stdin=RAW_INPUT, timeout=4)
+
+
+def flush(_hook: dict) -> None:
+    """SessionStart and PreCompact. Run in the background, so compaction never waits for the queue."""
+    data = data_location()
+    if (data / "outbox.jsonl").exists():
+        run("outbox", ["flush"], data_dir(), timeout=9)
+
+
+MODES = {
+    "session-start": session_start,
+    "prompt": prompt,
+    "tool": lambda hook: count(hook, 0),
+    "tool-reminder": remind,
+    "saved": saved,
+    "capture": capture,
+    "stop": report,
+    "flush": flush,
+}
+
+
+def main(argv: list) -> None:
+    mode = MODES.get(argv[0]) if argv else None
+    if mode:
+        mode(read_hook())
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except Exception:  # a hook must never interrupt Codex, and its failures are silent by design
+        pass
+    sys.exit(0)

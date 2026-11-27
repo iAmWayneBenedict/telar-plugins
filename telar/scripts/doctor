@@ -1,0 +1,98 @@
+#!/bin/sh
+# Read-only diagnostics for the Telar plugin: `doctor claude` or `doctor codex`. It reports the linked folder and how it
+# resolved, the opt-in hook switches, and whether the URL and token are present. Each host reads only its own settings:
+# Claude's plugin options (CLAUDE_PLUGIN_OPTION_*) for claude, and the TELAR_* environment for codex. It never prints a
+# token or the URL, never prints a local path, sends no request, and writes no file. Claude Code does not expose plugin
+# settings to a script the agent runs, so an absent Claude value is reported as unknown rather than guessed. Token
+# scopes come from get_telar_status, which the agent calls itself.
+host=${1:-}
+case "$host" in claude|codex) ;; *) echo "usage: doctor claude|codex"; exit 0;; esac
+here=$(cd "$(dirname "$0")" && pwd -P) || here=
+top=$(git rev-parse --show-toplevel 2>/dev/null) || top=
+
+# A switch comes only from the host's own setting: the Codex environment for codex, the Claude option for claude.
+switch() {
+  if [ "$host" = codex ]; then
+    if [ "$2" = true ]; then echo on; else echo off; fi
+  elif [ -n "$1" ]; then
+    if [ "$1" = true ]; then echo on; else echo off; fi
+  else
+    echo unknown
+  fi
+}
+
+echo "Telar plugin doctor (read-only: nothing is changed or sent)"
+echo
+echo "Link"
+# project-link is sourced in a subshell: it exits early when the repository name is not a usable project name, and the
+# subshell keeps that exit from ending this script. It resolves exactly as the hooks do.
+resolution=$(
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "  unknown: python3 is not installed, so .telar/project.json and the private mapping cannot be read"
+    exit 0
+  fi
+  top=$top
+  . "$here/project-link" || exit 0
+  file_folder=
+  if [ -f "$project_file" ]; then
+    file_folder=$(python3 -I -c "$telar_link_py" folder "$project_file" 2>/dev/null) || file_folder=
+  fi
+  if [ -n "$folder_id" ]; then
+    if [ -n "$file_folder" ] && [ "$file_folder" = "$folder_id" ]; then
+      echo "  folder: $folder_id (from .telar/project.json)"
+    else
+      echo "  folder: $folder_id (from the private mapping for this directory)"
+    fi
+  else
+    echo "  folder: none; the hooks send the repository name \"$slug\" and Telar matches it"
+    [ -f "$project_file" ] && [ -z "$file_folder" ] && echo "  note: .telar/project.json has no usable folder_id"
+    [ -f "$telar_mapping_file" ] && echo "  note: the private mapping has no usable entry for this directory"
+  fi
+  if [ "$memory_off" = true ]; then
+    echo "  memory: off (.telar/project.json); the hooks send memory=off and agents must not save memory here"
+  else
+    echo "  memory: on here; Telar's own project memory switch is not visible from this shell"
+  fi
+)
+if [ -n "$resolution" ]; then
+  printf '%s\n' "$resolution"
+else
+  echo "  no usable project name: the repository name has characters outside a-z, 0-9, dot, underscore and hyphen, or is too long. Set TELAR_PROJECT or link the repository."
+fi
+
+echo
+echo "Connection"
+# Each host reads only its own URL and token: the Codex environment for codex, Claude's plugin options for claude.
+if [ "$host" = codex ]; then
+  url=${TELAR_URL:-}
+  token=${TELAR_MCP_TOKEN:-}
+else
+  url=${CLAUDE_PLUGIN_OPTION_TELAR_URL:-}
+  token=${CLAUDE_PLUGIN_OPTION_TELAR_TOKEN:-}
+fi
+if [ -n "$url" ]; then
+  case "$url" in
+    https://?*) echo "  URL: set (https)";;
+    http://?*) echo "  URL: set (http; the token travels in a header, so use https:// unless Telar runs on this machine or a private network)";;
+    *) echo "  URL: set, but it is not an http(s) URL";;
+  esac
+elif [ "$host" = codex ]; then
+  echo "  URL: missing (set TELAR_URL in the environment that starts Codex)"
+else
+  echo "  URL: unknown (Claude Code does not show plugin settings to this shell; get_telar_status shows whether the server answers)"
+fi
+if [ -n "$token" ]; then
+  echo "  agent token: set (not shown)"
+elif [ "$host" = codex ]; then
+  echo "  agent token: missing (optional; only the session brief, activity log and offline outbox use it)"
+else
+  echo "  agent token: unknown (Claude Code does not show plugin settings to this shell; only the hooks use it)"
+fi
+
+echo
+echo "Hooks (opt-in)"
+echo "  session brief: $(switch "${CLAUDE_PLUGIN_OPTION_SESSION_BRIEF:-}" "${TELAR_SESSION_BRIEF:-}")"
+echo "  activity log: $(switch "${CLAUDE_PLUGIN_OPTION_ACTIVITY_LOG:-}" "${TELAR_ACTIVITY_LOG:-}")"
+echo "  save reminders: $(switch "${CLAUDE_PLUGIN_OPTION_SAVE_REMINDERS:-}" "${TELAR_SAVE_REMINDERS:-}")"
+echo "  offline outbox and pre-compaction flush: always installed; they send only when a URL and token are set"
+exit 0

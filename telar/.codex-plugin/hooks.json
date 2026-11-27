@@ -1,0 +1,29 @@
+{
+  "hooks": {
+    "SessionStart": [{
+      "hooks": [{"type": "command", "command": "\"${PLUGIN_ROOT}/scripts/codex-hook\" session-start", "timeout": 5}]
+    }, {
+      "hooks": [{"type": "command", "command": "\"${PLUGIN_ROOT}/scripts/codex-hook\" flush", "timeout": 10, "async": true}]
+    }],
+    "UserPromptSubmit": [{
+      "hooks": [{"type": "command", "command": "\"${PLUGIN_ROOT}/scripts/codex-hook\" prompt", "timeout": 3}]
+    }],
+    "PostToolUse": [{
+      "hooks": [{"type": "command", "command": "\"${PLUGIN_ROOT}/scripts/codex-hook\" tool", "timeout": 3, "async": true}]
+    }, {
+      "hooks": [{"type": "command", "command": "\"${PLUGIN_ROOT}/scripts/codex-hook\" tool-reminder", "timeout": 3}]
+    }, {
+      "matcher": "^mcp__(plugin_telar_)?telar__(save_memory|save_memories|save_checkpoint|finish_checkpoint|save_decision)$",
+      "hooks": [{"type": "command", "command": "\"${PLUGIN_ROOT}/scripts/codex-hook\" capture", "timeout": 5}]
+    }, {
+      "matcher": "^mcp__(plugin_telar_)?telar__(save_memory|save_memories|save_checkpoint|finish_checkpoint|save_decision)$",
+      "hooks": [{"type": "command", "command": "\"${PLUGIN_ROOT}/scripts/codex-hook\" saved", "timeout": 3}]
+    }],
+    "PreCompact": [{
+      "hooks": [{"type": "command", "command": "\"${PLUGIN_ROOT}/scripts/codex-hook\" flush", "timeout": 10, "async": true}]
+    }],
+    "Stop": [{
+      "hooks": [{"type": "command", "command": "\"${PLUGIN_ROOT}/scripts/codex-hook\" stop", "timeout": 5, "async": true}]
+    }]
+  }
+}

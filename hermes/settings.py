@@ -34,6 +34,7 @@ class Settings:
     token: str = field(default="", repr=False)
     auto_save: bool = False
     note_recall: bool = False
+    save_reminders: bool = False
     skip_platforms: tuple[str, ...] = DEFAULT_SKIP_PLATFORMS
     recall_timeout: float = 2.0
 
@@ -97,6 +98,7 @@ def load_settings(home: Optional[str] = None, overrides: Optional[Mapping[str, A
         token=_compat.get_secret(TOKEN_ENV, dict(env)) or "",
         auto_save=_truthy(pick("auto_save", "TELAR_AUTO_SAVE")),
         note_recall=_truthy(pick("note_recall", "TELAR_NOTE_RECALL")),
+        save_reminders=_truthy(pick("save_reminders", "TELAR_SAVE_REMINDERS")),
         skip_platforms=tuple(str(item).lower() for item in skip if item),
         recall_timeout=timeout,
     )
@@ -106,6 +108,6 @@ def save_file_settings(home: str, values: Mapping[str, Any]) -> None:
     """Merge non-secret values into `$HERMES_HOME/telar.json` (used by `hermes memory setup`)."""
     path = Path(home) / CONFIG_FILE
     merged = _read_json(path)
-    merged.update({k: v for k, v in values.items() if k in {"url", "auto_save", "note_recall"} and v is not None})
+    merged.update({k: v for k, v in values.items() if k in {"url", "auto_save", "note_recall", "save_reminders"} and v is not None})
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(merged, indent=2), encoding="utf-8")
