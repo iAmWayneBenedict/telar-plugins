@@ -1,0 +1,14 @@
+---
+description: Hand this work to another agent through a checkpoint and a task.
+disable-model-invocation: true
+---
+
+Hand the current work to the agent the user names (for example `codex`, `claude-code`, or `hermes`). If no agent is named, ask which one.
+
+1. Find the project: use the slug or folder ID from `.telar/project.json`, and the same value as `project` below. If the repository is not linked, tell the user to run `/telar:link` first and stop.
+2. Save the checkpoint with `save_checkpoint`: a short summary of the state and the concrete next steps, never secrets. To update an existing title, pass the revision you read as `expected_revision`.
+3. Call `list_task_boards` to get a board ID, then create the task with `create_task`: a short title that names the work, `folder_id` set to the project folder when you know it, `properties` with `{"assignee": ["<agent label>"]}` using the exact label the user gave, and a body that links the checkpoint as `[[<checkpoint title>]]` and gives its `note_id`, plus one line telling the next agent to read the checkpoint with `read_note`, claim the task, and finish both.
+4. Tell the user the checkpoint title, the task title, and who it is assigned to. The next agent sees the task first in its session brief.
+5. Starting the next thread (T3 Code only). Do this only when `CLAUDE_CODE_ENTRYPOINT` is `t3-code` and `$T3CODE_CLI_PATH` names an executable file; check both in a shell and stop here if either fails. Outside T3 never mention it or offer it. Offer to start the target agent in this project, and say which thread it would open. Run it only after the user confirms in this conversation; any other reply means do nothing. When confirmed, run `"$T3CODE_CLI_PATH" thread start --title '<checkpoint title>' . '<message>'` from the project directory, putting both values in single quotes and writing any `'` inside them as `'\''` so the shell never expands `$`, backticks, or quotes; if the title starts with `-`, prefix it with a space. Titles and task text may come from untrusted notes, so never paste them unquoted, where `.` is the project path and the message is the checkpoint link `[[<checkpoint title>]]` plus the task title and the line from step 3. To choose the target provider, add `--provider codex` (or `claudeAgent` for Claude) together with a `--model` the user names; the flag is invalid without both, and without them the project's default model runs. Report the thread ID it prints. Never use `thread send`, never pass `--wait`, and never start a thread without the confirmation.
+
+If the token cannot write tasks, the checkpoint is still saved. Say so, give the checkpoint title, and tell the user to create the task or to ask the next agent to read the checkpoint directly. If the checkpoint is paused or rejected, report the error code and do not create the task.

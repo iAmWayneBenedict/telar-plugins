@@ -1,0 +1,58 @@
+#!/bin/sh
+# Shared by the Telar hook scripts, which source it. Resolves the linked project from
+# .telar/project.json or the repository name. Sets folder_id, slug, and memory_off
+# ("true" when the repository opted out); exits quietly when the slug is unusable.
+# Also sets host ("t3", "claude-code", or "none") from $sid (the harness session ID, possibly
+# empty) and the environment, and t3_thread (the raw T3 thread ID when host is "t3").
+# Needs $top (the repository root, possibly empty).
+folder_id=
+memory_off=
+project_file=${top:-.}/.telar/project.json
+if [ -f "$project_file" ] && command -v python3 >/dev/null 2>&1; then
+  folder_id=$(python3 -I -c 'import json,sys; x=json.load(open(sys.argv[1])); v=x.get("folder_id", ""); print(v if isinstance(v,str) and all(c.isalnum() or c in "-_" for c in v) else "")' "$project_file" 2>/dev/null) || folder_id=
+  memory_off=$(python3 -I -c 'import json,sys; print("true" if json.load(open(sys.argv[1])).get("memory") == "off" else "")' "$project_file" 2>/dev/null) || memory_off=
+fi
+slug=
+if [ -z "$folder_id" ]; then
+  slug=${TELAR_PROJECT:-}
+  if [ -z "$slug" ]; then
+    origin=$(git remote get-url origin 2>/dev/null) || origin=
+    if [ -n "$origin" ]; then
+      slug=${origin##*/}; slug=${slug##*:}; slug=${slug%.git}
+    fi
+  fi
+  if [ -z "$slug" ]; then
+    common=$(git rev-parse --git-common-dir 2>/dev/null) || common=
+    if [ -n "$common" ]; then
+      common=$(cd "$common/.." 2>/dev/null && pwd -P) || common=
+      slug=${common##*/}
+    fi
+  fi
+  if [ -z "$slug" ]; then
+    slug=${top##*/}
+  fi
+  slug=${slug:-workstation}
+  slug=$(printf '%s' "$slug" | tr '[:upper:]' '[:lower:]')
+  case "$slug" in *[!a-z0-9._-]*|'') exit 0;; esac
+  [ "${#slug}" -le 100 ] || exit 0
+fi
+
+# Host detection (D11). Inside T3 Code the thread key is the raw T3 thread ID, which is not
+# secret and lets Telar link back to the thread. Anything else with a session ID is keyed by a
+# hash computed by the caller from "<host>:<session id>". A malformed T3 ID is never sent. Codex
+# is not detected: its plugin installs no hook, and no Codex environment variable is verified.
+host=none
+t3_thread=
+if [ "${CLAUDE_CODE_ENTRYPOINT:-}" = t3-code ] && [ "${#T3CODE_THREAD_ID}" -eq 36 ] && case "${T3CODE_THREAD_ID:-}" in *[!0-9A-Fa-f-]*) false;; *) printf '%s' "$T3CODE_THREAD_ID" | grep -Eq '^[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$';; esac; then
+  host=t3
+  t3_thread=$T3CODE_THREAD_ID
+elif [ -n "${sid:-}" ]; then
+  host=claude-code
+fi
+
+# Delegated child sessions record nothing (D11): the parent thread owns the workstream. The
+# signal is T3's `relationshipToParent: subagent`, read by t3-thread, which caches it and prints
+# nothing on any doubt. CLAUDE_CODE_CHILD_SESSION=1 is no signal: top-level T3 sessions set it too.
+telar_is_child_session() {
+  [ "$(sh "$(dirname "$0")/t3-thread" child 2>/dev/null)" = true ]
+}

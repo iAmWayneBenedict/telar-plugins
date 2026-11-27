@@ -1,0 +1,157 @@
+#!/bin/sh
+# Opt-in, metadata-only activity log. Usage: session-activity [stop|end]; the hook
+# JSON arrives on stdin. Only counts, the branch, a short commit, and up to 10
+# changed paths leave the machine; prompts, replies, and diffs never do. Prints
+# nothing and always exits 0, so a hook failure never interrupts the harness.
+mode=${1:-stop}
+data=${CLAUDE_PLUGIN_DATA:-${TMPDIR:-/tmp}/telar-plugin-$(id -u)}
+command -v python3 >/dev/null 2>&1 || exit 0
+python3 -I -c 'import os, stat, sys
+p = sys.argv[1]
+try:
+    os.makedirs(p, mode=0o700, exist_ok=True)
+    s = os.lstat(p)
+    assert stat.S_ISDIR(s.st_mode) and s.st_uid == os.getuid() and not s.st_mode & 0o022
+except (OSError, AssertionError):
+    sys.exit(1)' "$data" || exit 0
+[ ! -L "$data/activity" ] && [ ! -L "$data/incognito" ] || exit 0
+input=$(cat)
+
+# Session end only clears this session's local flags.
+if [ "$mode" = end ]; then
+  sid=$(printf '%s' "$input" | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("session_id",""))' 2>/dev/null) || exit 0
+  case "$sid" in ''|*[!A-Za-z0-9_-]*) exit 0;; esac
+  # The incognito flag stays: a slow, async final Stop hook may still be running and
+  # must still see it. Session ids are never reused; old flags are swept after 7 days.
+  rm -f "$data/activity/$sid"
+  find "$data/incognito" -type f -mtime +7 -exec rm -f {} + 2>/dev/null
+  exit 0
+fi
+
+[ "${CLAUDE_PLUGIN_OPTION_ACTIVITY_LOG:-false}" = true ] || exit 0
+url=${CLAUDE_PLUGIN_OPTION_TELAR_URL:-}
+token=${CLAUDE_PLUGIN_OPTION_TELAR_TOKEN:-}
+[ -n "$url" ] && [ -n "$token" ] || exit 0
+case "$token" in *'
+'*) exit 0;; esac
+
+# Counts come from the local transcript; its text is never read into the payload.
+summary=$(printf '%s' "$input" | python3 -I -c '
+import json, sys
+hook = json.load(sys.stdin)
+tools = prompts = 0
+try:
+    with open(hook.get("transcript_path") or "") as transcript:
+        for raw in transcript:
+            try:
+                entry = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict) or entry.get("isSidechain"):
+                continue
+            content = (entry.get("message") or {}).get("content")
+            blocks = content if isinstance(content, list) else []
+            if entry.get("type") == "assistant":
+                tools += sum(1 for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use")
+            elif entry.get("type") == "user" and not entry.get("isMeta") and not entry.get("isCompactSummary"):
+                if isinstance(content, str) and content.strip():
+                    prompts += 1
+                elif any(isinstance(b, dict) and b.get("type") == "text" for b in blocks) and not any(isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks):
+                    prompts += 1
+except OSError:
+    pass
+print(hook.get("session_id", ""))
+print(hook.get("cwd", ""))
+print(tools)
+print(prompts)
+' 2>/dev/null) || exit 0
+sid=$(printf '%s\n' "$summary" | sed -n 1p)
+cwd=$(printf '%s\n' "$summary" | sed -n 2p)
+tools=$(printf '%s\n' "$summary" | sed -n 3p)
+prompts=$(printf '%s\n' "$summary" | sed -n 4p)
+case "$sid" in ''|*[!A-Za-z0-9_-]*) exit 0;; esac
+case "$tools$prompts" in ''|*[!0-9]*) exit 0;; esac
+[ "$tools" -ge 3 ] || exit 0
+# Incognito is a best-effort per-session flag written by /telar:incognito.
+[ ! -e "$data/incognito/$sid" ] || exit 0
+# Nothing new since the last report for this session.
+[ "$(cat "$data/activity/$sid" 2>/dev/null)" != "$tools $prompts" ] || exit 0
+
+[ -z "$cwd" ] || cd "$cwd" 2>/dev/null || exit 0
+top=$(git rev-parse --show-toplevel 2>/dev/null) || top=
+. "$(dirname "$0")/project-link"
+[ -z "$memory_off" ] || exit 0
+! telar_is_child_session || exit 0
+
+# The environment ID lets the server build the "Open in T3" link for a raw thread key.
+t3_environment=
+[ "$host" != t3 ] || t3_environment=$(sh "$(dirname "$0")/t3-thread" environment 2>/dev/null) || t3_environment=
+
+# Reports after every turn replace one another on the server, keyed by this thread: the raw
+# T3 thread ID inside T3 Code, otherwise a hash of "<host>:<session id>".
+payload=$(python3 -I -c '
+import hashlib, json, subprocess, sys
+project, tools, prompts, sid, host, t3_thread, t3_environment = sys.argv[1:8]
+def git(*args):
+    try:
+        # No optional locks: a background status must never take .git/index.lock
+        # while the agent is committing in the same repository.
+        return subprocess.run(["git", "--no-optional-locks", *args], capture_output=True, text=True, timeout=1).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+branch = git("rev-parse", "--abbrev-ref", "HEAD").strip()
+commit = git("rev-parse", "--short=12", "HEAD").strip()
+fields = git("status", "--porcelain=v1", "-z").split("\0")
+paths, index = [], 0
+while index < len(fields):
+    entry = fields[index]
+    index += 1
+    if len(entry) < 4:
+        continue
+    if entry[0] in "RC":
+        index += 1
+    path = entry[3:]
+    if path and len(path) <= 200 and not path.startswith(("/", "~")) and ".." not in path.split("/") and path.isprintable() and "\\" not in path:
+        paths.append(path)
+body = {"project": project, "tool_calls": int(tools), "prompts": int(prompts),
+        "thread": t3_thread if host == "t3" else hashlib.sha256((host + ":" + sid).encode()).hexdigest(), "paths": paths[:10]}
+if branch and branch != "HEAD" and len(branch) <= 100 and branch.isprintable():
+    body["branch"] = branch
+if 7 <= len(commit) <= 40 and all(c in "0123456789abcdef" for c in commit):
+    body["commit"] = commit
+if host == "t3" and t3_environment:
+    body["environment"] = t3_environment
+print(json.dumps(body, separators=(",", ":")))
+' "${folder_id:-$slug}" "$tools" "$prompts" "$sid" "$host" "$t3_thread" "$t3_environment" 2>/dev/null) || exit 0
+[ -n "$payload" ] || exit 0
+
+status=$(printf 'Authorization: Bearer %s\n' "$token" | curl --silent --max-time 2 --output /dev/null --write-out '%{http_code}' --header @- --header 'Content-Type: application/json' --data "$payload" "${url%/}/api/agent/activity" 2>/dev/null) || status=000
+case "$status" in
+  000|5??)
+    printf '%s' "$payload" | python3 -I -c 'import json,sys; print(json.dumps({"tool":"activity", "arguments":json.load(sys.stdin), "session_id":sys.argv[1], "cwd":sys.argv[2]}))' "$sid" "$cwd" | "$(dirname "$0")/outbox" add >/dev/null
+    ;;
+  204)
+    printf '%s' "$payload" | "$(dirname "$0")/outbox" ack-activity
+    ;;
+esac
+# Only a recorded response acknowledges queued counts.
+case "$status" in 204) ;; *) exit 0;; esac
+python3 -I -c 'import os,sys
+p,sid,tools,prompts=sys.argv[1:]
+root=os.open(p, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    try: os.mkdir("activity", 0o700, dir_fd=root)
+    except FileExistsError: pass
+    directory=os.open("activity", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root)
+    try:
+        info=os.fstat(directory)
+        if info.st_uid != os.getuid() or info.st_mode & 0o022: raise ValueError("unsafe activity directory")
+        fd=os.open(sid, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+        with os.fdopen(fd, "w") as f:
+            info=os.fstat(f.fileno())
+            if info.st_uid != os.getuid() or info.st_mode & 0o022: raise ValueError("unsafe activity file")
+            f.truncate(0)
+            f.write(tools + " " + prompts)
+    finally: os.close(directory)
+finally: os.close(root)' "$data" "$sid" "$tools" "$prompts" 2>/dev/null
+exit 0

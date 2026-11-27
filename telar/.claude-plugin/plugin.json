@@ -1,0 +1,33 @@
+{
+  "name": "telar",
+  "version": "1.0.0",
+  "description": "Connect your agent to your Telar workspace.",
+  "userConfig": {
+    "telar_url": {
+      "type": "string",
+      "title": "Telar URL",
+      "description": "The URL of your Telar server, without a trailing slash."
+    },
+    "telar_token": {
+      "type": "string",
+      "title": "Telar agent token (optional)",
+      "description": "Optional. Only the session brief, the activity log and the offline outbox use it. The Telar MCP tools sign in through the browser and do not need it.",
+      "sensitive": true
+    },
+    "session_brief": {
+      "type": "boolean",
+      "title": "Session brief",
+      "description": "Load a short project brief at session start.",
+      "default": false
+    },
+    "activity_log": {
+      "type": "boolean",
+      "title": "Activity log",
+      "description": "After a session with at least 3 tool calls, share only counts, the branch, a short commit, and up to 10 changed file paths with Telar. Never prompts, replies, or file contents.",
+      "default": false
+    }
+  },
+  "mcpServers": "./.claude-plugin/mcp.json",
+  "hooks": "./.claude-plugin/hooks.json",
+  "license": "MIT"
+}

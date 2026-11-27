@@ -1,0 +1,17 @@
+{
+  "name": "telar",
+  "plugins": [
+    {
+      "name": "telar",
+      "source": {
+        "source": "local",
+        "path": "./telar"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

@@ -1,0 +1,1 @@
+Start with `recall_notes` for bounded excerpts or `search_notes` for result pages. Literal search works without semantic indexing; use semantic search only when available. Use `get_note_context` for bounded context and `read_note` when the full body is needed. Follow cursors and check freshness before relying on results.

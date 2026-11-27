@@ -1,0 +1,10 @@
+name: telar
+version: 1.0.0
+description: "Telar memory provider, note recall, offline outbox, nightly memory cleanup and the hermes telar commands."
+# Explicit, so Hermes does not classify the plugin as an exclusive memory provider from its source text.
+# The same directory is also loaded as the memory provider when memory.provider is telar.
+kind: standalone
+hooks:
+  - pre_llm_call
+  - on_session_start
+  - post_tool_call

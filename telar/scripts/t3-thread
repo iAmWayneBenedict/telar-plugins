@@ -1,0 +1,108 @@
+#!/bin/sh
+'''command' -v python3 >/dev/null 2>&1 || exit 0; exec python3 -I "$0" "$@" 2>/dev/null
+' '''
+"""Usage: t3-thread <child|environment>
+
+Reads this T3 Code thread with `t3 thread show --json` and prints `true` when it is a
+delegated child (`relationshipToParent` is `subagent`), or the environment ID from its
+`link`. Prints nothing otherwise, including on any error, a timeout, or an unknown shape,
+so callers treat the thread as not a child. Message content is never kept: only those
+two values are cached."""
+import hashlib
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from urllib.parse import unquote
+
+TIMEOUT = 1
+KEEP = 7 * 86400
+RETRY = 600  # a failed lookup is not repeated on every hook
+UUID = r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}'
+# Delegated thread IDs are not UUIDs (`thread:delegated-task:...`). A leading dash would read as a flag.
+THREAD = re.compile(r'[A-Za-z0-9_][A-Za-z0-9:%._-]{0,511}')
+LINK = re.compile(r'(?:https://app\.t3\.codes/threads|t3-thread://v2)/(' + UUID + r')/([^/?#\s]+)')
+
+
+def lookup(cli, thread):
+    env = {k: v for k, v in os.environ.items() if not k.startswith('CLAUDE_PLUGIN_OPTION_') and k != 'TELAR_MCP_TOKEN'}
+    done = subprocess.run([cli, 'thread', 'show', '--json', '--messages', '0', thread], capture_output=True, text=True,
+                          timeout=TIMEOUT, stdin=subprocess.DEVNULL, env=env, check=True)
+    shown = json.loads(done.stdout)['thread']
+    if shown['threadId'] != thread:
+        raise ValueError('another thread')
+    parent, link = shown.get('parentThreadId'), shown.get('link')
+    match = LINK.fullmatch(link) if isinstance(link, str) else None
+    return {'child': shown.get('relationshipToParent') == 'subagent' and isinstance(parent, str) and bool(parent),
+            'environment': match[1].lower() if match and unquote(match[2]) == thread else None}
+
+
+def cache_file(thread):
+    data = Path(os.environ.get('CLAUDE_PLUGIN_DATA') or os.path.join(os.environ.get('TMPDIR') or '/tmp', 'telar-plugin-' + str(os.getuid())))
+    data.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory = data / 't3'
+    for path in (data, directory):
+        path.mkdir(mode=0o700, exist_ok=True)
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise OSError('unsafe data directory')
+    return directory / hashlib.sha256(thread.encode()).hexdigest()
+
+
+def read(path):
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW)) as source:
+            age = time.time() - os.fstat(source.fileno()).st_mtime
+            value = json.load(source)
+        return value if age < (KEEP if value.get('ok') else RETRY) else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def write(path, value):
+    for old in path.parent.iterdir():
+        if time.time() - old.lstat().st_mtime > KEEP:
+            old.unlink(missing_ok=True)
+    fd, name = tempfile.mkstemp(prefix='.t3-', dir=path.parent)
+    with os.fdopen(fd, 'w') as output:
+        json.dump(value, output)
+    os.replace(name, path)
+
+
+def main():
+    thread, cli = os.environ.get('T3CODE_THREAD_ID', ''), os.environ.get('T3CODE_CLI_PATH', '')
+    if os.environ.get('CLAUDE_CODE_ENTRYPOINT') != 't3-code' or not THREAD.fullmatch(thread):
+        return
+    if not os.path.isabs(cli) or not os.path.isfile(cli) or not os.access(cli, os.X_OK):
+        return
+    try:
+        path = cache_file(thread)
+    except OSError:
+        path = None
+    value = read(path) if path else None
+    if value is None:
+        try:
+            value = {'ok': True, **lookup(cli, thread)}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+            value = {'ok': False}
+        try:
+            if path:
+                write(path, value)
+        except OSError:
+            pass
+    if sys.argv[1:] == ['child'] and value.get('child') is True:
+        print('true')
+    elif sys.argv[1:] == ['environment'] and re.fullmatch(UUID, str(value.get('environment'))):
+        print(value['environment'])
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception:  # a hook must never fail because of T3
+        pass

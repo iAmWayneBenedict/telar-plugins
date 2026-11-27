@@ -1,0 +1,21 @@
+#!/bin/sh
+# Session context is explicitly opt-in and failures never interrupt the harness.
+[ "${CLAUDE_PLUGIN_OPTION_SESSION_BRIEF:-false}" = true ] || exit 0
+url=${CLAUDE_PLUGIN_OPTION_TELAR_URL:-}
+token=${CLAUDE_PLUGIN_OPTION_TELAR_TOKEN:-}
+[ -n "$url" ] && [ -n "$token" ] || exit 0
+case "$token" in *'
+'*) exit 0;; esac
+
+top=$(git rev-parse --show-toplevel 2>/dev/null) || top=
+. "$(dirname "$0")/project-link"
+if [ -n "$folder_id" ]; then
+  parameter="folder_id=$folder_id"
+else
+  parameter="slug=$slug"
+fi
+memory_parameter=
+[ -z "$memory_off" ] || memory_parameter=memory=off
+result=$(printf 'Authorization: Bearer %s\n' "$token" | curl --silent --fail --max-time 2 --header @- --get --data-urlencode "$parameter" ${memory_parameter:+--data-urlencode} ${memory_parameter:+"$memory_parameter"} "${url%/}/api/agent/brief" 2>/dev/null) || exit 0
+[ -z "$result" ] || printf '%s\n' "$result"
+exit 0

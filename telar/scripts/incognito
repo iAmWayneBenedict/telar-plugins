@@ -1,0 +1,14 @@
+#!/bin/sh
+# Usage: incognito <on|off> <session id> [plugin data dir]
+# Marks one session incognito so the activity hook records nothing for it. The
+# hook looks in the same directory, and clears the flag when the session ends.
+mode=${1:-}; session=${2:-}
+case "$session" in ''|*[!A-Za-z0-9_-]*) echo "Telar: no usable session id, incognito not enforced for activity." >&2; exit 1;; esac
+[ "${#session}" -le 100 ] || exit 1
+data=${3:-${CLAUDE_PLUGIN_DATA:-${TMPDIR:-/tmp}/telar-plugin-$(id -u)}}
+case "$data" in /*) ;; *) data=${TMPDIR:-/tmp}/telar-plugin-$(id -u);; esac
+case "$mode" in
+  on) (umask 077 && mkdir -p "$data/incognito" && : > "$data/incognito/$session") || exit 1; echo "Telar activity logging is off for this session.";;
+  off) rm -f "$data/incognito/$session"; echo "Telar activity logging is back on for this session.";;
+  *) exit 1;;
+esac

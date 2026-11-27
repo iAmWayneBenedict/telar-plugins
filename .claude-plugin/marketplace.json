@@ -1,0 +1,17 @@
+{
+  "name": "telar",
+  "owner": {
+    "name": "Telar"
+  },
+  "metadata": {
+    "description": "Telar agent plugins for Claude Code, Codex and Hermes Agent."
+  },
+  "plugins": [
+    {
+      "name": "telar",
+      "source": "./telar",
+      "description": "Connect your agent to your Telar workspace.",
+      "version": "1.0.0"
+    }
+  ]
+}

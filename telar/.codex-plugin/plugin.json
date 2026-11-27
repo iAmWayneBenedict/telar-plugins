@@ -1,0 +1,17 @@
+{
+  "name": "telar",
+  "version": "1.0.0",
+  "description": "Connect your agent to your Telar workspace.",
+  "keywords": [
+    "telar",
+    "notes",
+    "tasks"
+  ],
+  "skills": "./skills",
+  "interface": {
+    "displayName": "Telar",
+    "shortDescription": "Work with your Telar workspace",
+    "logo": "./assets/telar-app-icon.png",
+    "defaultPrompt": "Help me work with my Telar workspace."
+  }
+}

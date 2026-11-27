@@ -1,0 +1,19 @@
+{
+  "hooks": {
+    "SessionStart": [{
+      "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/session-brief\"", "timeout": 3}]
+    }, {
+      "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/outbox\" flush", "timeout": 10, "async": true}]
+    }],
+    "PostToolUseFailure": [{
+      "matcher": "mcp__plugin_telar_telar__(save_memory|save_memories|save_checkpoint|finish_checkpoint|save_decision)",
+      "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/outbox\" hook", "timeout": 3}]
+    }],
+    "Stop": [{
+      "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/session-activity\" stop", "timeout": 5, "async": true}]
+    }],
+    "SessionEnd": [{
+      "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/session-activity\" end", "timeout": 2}]
+    }]
+  }
+}
