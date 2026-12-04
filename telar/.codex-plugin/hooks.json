@@ -1,29 +1,29 @@
 {
   "hooks": {
     "SessionStart": [{
-      "hooks": [{"type": "command", "command": "\"${PLUGIN_ROOT}/scripts/codex-hook\" session-start", "timeout": 5}]
+      "hooks": [{"type": "command", "command": "\"${PLUGIN_ROOT}/scripts/codex-hook\" session-start", "timeout": 5, "statusMessage": "Telar: Preparing session brief"}]
     }, {
-      "hooks": [{"type": "command", "command": "\"${PLUGIN_ROOT}/scripts/codex-hook\" flush", "timeout": 10, "async": true}]
+      "hooks": [{"type": "command", "command": "\"${PLUGIN_ROOT}/scripts/codex-hook\" flush", "timeout": 10, "async": true, "statusMessage": "Telar: Syncing queued writes at session start"}]
     }],
     "UserPromptSubmit": [{
-      "hooks": [{"type": "command", "command": "\"${PLUGIN_ROOT}/scripts/codex-hook\" prompt", "timeout": 3}]
+      "hooks": [{"type": "command", "command": "\"${PLUGIN_ROOT}/scripts/codex-hook\" prompt", "timeout": 3, "statusMessage": "Telar: Processing prompt activity"}]
     }],
     "PostToolUse": [{
-      "hooks": [{"type": "command", "command": "\"${PLUGIN_ROOT}/scripts/codex-hook\" tool", "timeout": 3, "async": true}]
+      "hooks": [{"type": "command", "command": "\"${PLUGIN_ROOT}/scripts/codex-hook\" tool", "timeout": 3, "async": true, "statusMessage": "Telar: Tracking tool activity"}]
     }, {
-      "hooks": [{"type": "command", "command": "\"${PLUGIN_ROOT}/scripts/codex-hook\" tool-reminder", "timeout": 3}]
-    }, {
-      "matcher": "^mcp__(plugin_telar_)?telar__(save_memory|save_memories|save_checkpoint|finish_checkpoint|save_decision)$",
-      "hooks": [{"type": "command", "command": "\"${PLUGIN_ROOT}/scripts/codex-hook\" capture", "timeout": 5}]
+      "hooks": [{"type": "command", "command": "\"${PLUGIN_ROOT}/scripts/codex-hook\" tool-reminder", "timeout": 3, "statusMessage": "Telar: Checking save reminders"}]
     }, {
       "matcher": "^mcp__(plugin_telar_)?telar__(save_memory|save_memories|save_checkpoint|finish_checkpoint|save_decision)$",
-      "hooks": [{"type": "command", "command": "\"${PLUGIN_ROOT}/scripts/codex-hook\" saved", "timeout": 3}]
+      "hooks": [{"type": "command", "command": "\"${PLUGIN_ROOT}/scripts/codex-hook\" capture", "timeout": 5, "statusMessage": "Telar: Checking failed writes for offline recovery"}]
+    }, {
+      "matcher": "^mcp__(plugin_telar_)?telar__(save_memory|save_memories|save_checkpoint|finish_checkpoint|save_decision)$",
+      "hooks": [{"type": "command", "command": "\"${PLUGIN_ROOT}/scripts/codex-hook\" saved", "timeout": 3, "statusMessage": "Telar: Updating save reminder state"}]
     }],
     "PreCompact": [{
-      "hooks": [{"type": "command", "command": "\"${PLUGIN_ROOT}/scripts/codex-hook\" flush", "timeout": 10, "async": true}]
+      "hooks": [{"type": "command", "command": "\"${PLUGIN_ROOT}/scripts/codex-hook\" flush", "timeout": 10, "async": true, "statusMessage": "Telar: Syncing queued writes before compaction"}]
     }],
     "Stop": [{
-      "hooks": [{"type": "command", "command": "\"${PLUGIN_ROOT}/scripts/codex-hook\" stop", "timeout": 5, "async": true}]
+      "hooks": [{"type": "command", "command": "\"${PLUGIN_ROOT}/scripts/codex-hook\" stop", "timeout": 5, "async": true, "statusMessage": "Telar: Reporting session activity"}]
     }]
   }
 }
